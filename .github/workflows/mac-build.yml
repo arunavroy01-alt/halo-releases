@@ -1,0 +1,109 @@
+# Builds the Halo macOS app (one universal DMG for Intel and Apple Silicon) from the private source
+# repo and attaches it to this repo's GitHub release for that version.
+#
+# It runs here, in the public releases repo, because Actions minutes are free for public repos.
+# The source stays private: it is checked out with HALO_DICOM_VIEWER_TOKEN (read-only, fine-grained).
+# Only the build logs and the app, which is published anyway, are public.
+#
+# Started by tools/release.mjs in the source repo (repository_dispatch "mac-build" with the tag),
+# or by hand: Actions → Mac build → Run workflow → tag (e.g. v1.0.9).
+name: Mac build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag in the source repo, e.g. v1.0.9'
+        required: true
+      publish:
+        description: 'Attach the files to the release with that tag (otherwise only keep them as a run artifact)'
+        type: boolean
+        default: true
+  repository_dispatch:
+    types: [mac-build]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-build-${{ github.event.inputs.tag || github.event.client_payload.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.event.inputs.tag || github.event.client_payload.tag }}
+      PUBLISH: ${{ github.event_name == 'repository_dispatch' || github.event.inputs.publish == 'true' }}
+    steps:
+      - name: Check the tag
+        run: |
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::bad tag '$TAG'"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: arunavroy01-alt/halo-dicom-viewer
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.HALO_DICOM_VIEWER_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: node build.mjs
+
+      - name: Package
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --mac --universal --publish never
+
+      - name: Check the app
+        run: |
+          APP="release/mac-universal/Halo.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          lipo -archs "$APP/Contents/MacOS/Halo"
+          hdiutil attach -nobrowse -readonly release/Halo-Mac.dmg
+          ls /Volumes/Halo*
+          hdiutil detach /Volumes/Halo* || true
+          ls -la release
+
+      - name: Start the app once (smoke test)
+        run: |
+          APP="release/mac-universal/Halo.app"
+          mkdir -p empty
+          HALO_SELFTEST="$PWD/empty" HALO_SHOT="$PWD/mac-shot.png" "$APP/Contents/MacOS/Halo" > selftest.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 60); do kill -0 $PID 2>/dev/null || break; sleep 1; done
+          kill $PID 2>/dev/null || true
+          head -60 selftest.log
+          grep -q '"native": "function"' selftest.log
+
+      - name: Attach to the release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null || { echo "::error::no release $TAG in $GITHUB_REPOSITORY"; exit 1; }
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
+            release/Halo-Mac.dmg release/Halo-Mac.dmg.blockmap \
+            release/Halo-Mac.zip release/Halo-Mac.zip.blockmap \
+            release/latest-mac.yml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: halo-mac-${{ env.TAG }}
+          path: |
+            release/Halo-Mac.dmg
+            release/latest-mac.yml
+            mac-shot.png
+            selftest.log
+          if-no-files-found: ignore
+          retention-days: 7
